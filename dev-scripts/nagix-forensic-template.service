@@ -1,0 +1,56 @@
+[Unit]
+Description=NAGIX Forensic Monitor: %i
+Documentation=https://github.com/LucasPrini/nagix-scripts
+# Don't start automatically - triggered by alerts
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+ExecStart=/root/bin/nagix-scripts/%i_monitor.sh -f 600 -i 10 -l /var/log/nagix-logs
+TimeoutStartSec=900           # Max 15 minutes execution time
+TimeoutStopSec=30
+
+# User and Group
+User=root
+Group=root
+
+# Resource Limits (Higher for forensic analysis)
+CPUQuota=15%                  # Max 15% CPU for forensic mode
+MemoryMax=100M                # Max 100MB RAM for forensic
+MemoryHigh=80M                # Throttle at 80MB
+TasksMax=20                   # Max 20 processes/threads
+
+# I/O Limits (Higher priority for forensic)
+IOWeight=100                  # Normal I/O priority
+BlockIOWeight=100
+
+# Network accounting
+IPAccounting=yes
+
+# Security restrictions (same as template)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/log/nagix-logs /tmp
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+# Capability restrictions
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_PTRACE
+AmbientCapabilities=CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_PTRACE
+
+# Process restrictions
+LimitNOFILE=2048              # Higher limit for forensic analysis
+LimitNPROC=30                 # Higher process limit
+
+# Environment variables for forensic mode
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="NAGIX_FORENSIC_MODE=1"
+
+[Install]
+# Don't install by default - triggered manually

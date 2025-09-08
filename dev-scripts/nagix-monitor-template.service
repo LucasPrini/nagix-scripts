@@ -1,0 +1,60 @@
+[Unit]
+Description=NAGIX Monitor: %i
+After=network.target
+Documentation=https://github.com/LucasPrini/nagix-scripts
+
+[Service]
+Type=simple
+ExecStart=/root/bin/nagix-scripts/%i_monitor.sh -l /var/log/nagix-logs
+Restart=always
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+
+# User and Group
+User=root
+Group=root
+
+# Resource Limits (Production Safety)
+CPUQuota=5%                    # Max 5% CPU usage
+MemoryMax=50M                  # Max 50MB RAM
+MemoryHigh=40M                 # Throttle at 40MB
+TasksMax=10                    # Max 10 processes/threads
+
+# I/O Limits
+IOWeight=10                    # Low I/O priority (1-10000, default 100)
+BlockIOWeight=10               # Low block I/O priority
+
+# Network limits (if supported)
+IPAccounting=yes
+
+# Security restrictions
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/log/nagix-logs /tmp
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+# Capability restrictions
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_PTRACE
+AmbientCapabilities=CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_PTRACE
+
+# Process restrictions
+LimitNOFILE=1024              # Max 1024 file descriptors
+LimitNPROC=20                 # Max 20 processes
+
+# Watchdog and health checks
+WatchdogSec=300               # 5 minute watchdog timeout
+NotifyAccess=none
+
+# Environment
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+[Install]
+WantedBy=multi-user.target

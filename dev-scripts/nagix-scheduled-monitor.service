@@ -1,0 +1,52 @@
+[Unit]
+Description=NAGIX Scheduled System Analysis
+Documentation=https://github.com/LucasPrini/nagix-scripts
+Wants=nagix-scheduled-monitor.timer
+
+[Service]
+Type=oneshot
+ExecStart=/root/bin/nagix-scripts/system_analysis.sh
+TimeoutStartSec=1800          # Max 30 minutes execution
+TimeoutStopSec=60
+
+# User and Group
+User=root
+Group=root
+
+# Resource Limits (Conservative for scheduled runs)
+CPUQuota=10%                  # Max 10% CPU
+MemoryMax=100M                # Max 100MB RAM
+MemoryHigh=80M                # Throttle at 80MB
+TasksMax=15                   # Max 15 processes
+
+# I/O Limits
+IOWeight=50                   # Medium I/O priority
+BlockIOWeight=50
+
+# Security restrictions
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/log/nagix-logs /tmp
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+# Capability restrictions
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_PTRACE
+AmbientCapabilities=CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_PTRACE
+
+# Process restrictions
+LimitNOFILE=1024
+LimitNPROC=25
+
+# Environment
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="NAGIX_SCHEDULED_MODE=1"
+
+[Install]
+WantedBy=multi-user.target
