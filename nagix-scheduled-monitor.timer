@@ -1,0 +1,21 @@
+[Unit]
+Description=NAGIX Scheduled System Analysis Timer
+Documentation=https://github.com/LucasPrini/nagix-scripts
+Requires=nagix-scheduled-monitor.service
+
+[Timer]
+# Run every Sunday at 2 AM (low activity time)
+OnCalendar=Sun *-*-* 02:00:00
+# If system was down, run 30 minutes after boot
+OnBootSec=30min
+# Add randomization to avoid multiple systems running simultaneously
+RandomizedDelaySec=300
+
+# Persistence
+Persistent=true
+
+# Accuracy (allow some drift for power saving)
+AccuracySec=1h
+
+[Install]
+WantedBy=timers.target
