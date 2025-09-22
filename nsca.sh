@@ -570,7 +570,7 @@ configure_firewall() {
 }
 
 install_monitoring_tools() {
-    for tool in htop iotop nethogs ncdu tree; do
+    for tool in htop iotop nethogs ncdu tree bc sysstat; do
         if ! command_exists "$tool"; then
             install_package "$tool"
         fi

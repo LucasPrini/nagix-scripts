@@ -6,13 +6,20 @@
 
 # Configuration Variables
 SCRIPT_NAME="disk_monitor"                  # Script identifier for logging
-LOG_DIR="/var/log"                          # Log directory (fallback to /tmp if not writable)
+LOG_DIR="/var/log/nagix-logs"               # Main log directory
+ZABBIX_LOG_DIR="/var/log/zabbix"            # Zabbix log directory
 LOG_FILE=""                                 # Will be set based on permissions
+ZABBIX_LOG_FILE=""                          # Zabbix-specific log file (will be set based on permissions)
 INTERVAL=30                                 # Monitoring interval in seconds
 DISK_USAGE_THRESHOLD=85                     # Disk usage threshold to trigger detailed logging
 DISK_IO_THRESHOLD=80                        # Disk I/O threshold (% busy) to trigger logging
 MAX_PROCESSES=10                            # Number of top processes to log
 MAX_LOG_SIZE=10485760                       # Max log size in bytes (10MB)
+
+# Zabbix logging variables
+PEAK_DISK_USAGE=0                           # Track peak disk usage
+PEAK_DISK_DATA=""                           # Store complete peak disk interval data
+LATEST_DISK_DATA=""                         # Store latest disk interval data
 
 # Color codes for terminal output (safe fallback if not supported)
 RED='\033[0;31m'
@@ -22,20 +29,30 @@ NC='\033[0m' # No Color
 
 # Function: Setup logging with fallback options
 setup_logging() {
-    # Try to write to /var/log first, fallback to /tmp, then current directory
-    if [ -w "$LOG_DIR" ]; then
+    # Create directories if they don't exist
+    mkdir -p "$LOG_DIR" "$ZABBIX_LOG_DIR" 2>/dev/null
+    
+    # Try to write to designated directories first, fallback to /tmp, then current directory
+    if [ -w "$LOG_DIR" ] && [ -w "$ZABBIX_LOG_DIR" ]; then
         LOG_FILE="$LOG_DIR/${SCRIPT_NAME}.log"
+        ZABBIX_LOG_FILE="$ZABBIX_LOG_DIR/zabbix_disk.log"
     elif [ -w "/tmp" ]; then
         LOG_FILE="/tmp/${SCRIPT_NAME}.log"
-        echo "Warning: Using /tmp for logging - /var/log not writable"
+        ZABBIX_LOG_FILE="/tmp/zabbix_disk.log"
+        echo "Warning: Using /tmp for logging - designated directories not writable"
     else
         LOG_FILE="./${SCRIPT_NAME}.log"
+        ZABBIX_LOG_FILE="./zabbix_disk.log"
         echo "Warning: Using current directory for logging"
     fi
     
-    # Create log file if it doesn't exist
+    # Create log files if they don't exist
     touch "$LOG_FILE" 2>/dev/null || {
-        echo "Error: Cannot create log file. Check permissions."
+        echo "Error: Cannot create main log file. Check permissions."
+        exit 1
+    }
+    touch "$ZABBIX_LOG_FILE" 2>/dev/null || {
+        echo "Error: Cannot create Zabbix log file. Check permissions."
         exit 1
     }
 }
@@ -176,9 +193,77 @@ get_system_info() {
     echo "Hostname: $hostname | Uptime: $uptime | Load Average:$load_avg"
 }
 
+# Function: Format disk data for Zabbix log (cleaner format)
+format_disk_data_for_zabbix() {
+    local alert_type="$1"     # USAGE or IO
+    local alert_value="$2"   # Usage % or device info
+    local timestamp="$3"
+    local system_info="$4"
+    local processes_data="$5"
+    local filesystem_data="$6"
+    local event_type="$7"    # LATEST or PEAK
+    
+    local formatted_data=""
+    if [ "$alert_type" = "USAGE" ]; then
+        formatted_data="=== DISK USAGE ALERT: ${alert_value} at ${timestamp} (${event_type}) ===\n"
+    else
+        formatted_data="=== DISK I/O ALERT: ${alert_value} at ${timestamp} (${event_type}) ===\n"
+    fi
+    
+    formatted_data="${formatted_data}${system_info}\n\n"
+    
+    # Add filesystem details if available - avoid subshell issue
+    if [ -n "$filesystem_data" ]; then
+        formatted_data="${formatted_data}FILESYSTEM DETAILS:\n"
+        local filesystem_lines=""
+        while IFS= read -r line; do
+            if echo "$line" | grep -qE "(FILESYSTEM:|LARGEST_DIRS:|INODE_USAGE:)"; then
+                local detail_line=$(echo "$line" | sed 's/.*:\s*//')
+                filesystem_lines="${filesystem_lines}${detail_line}\n"
+            fi
+        done <<< "$filesystem_data"
+        formatted_data="${formatted_data}${filesystem_lines}\n"
+    fi
+    
+    formatted_data="${formatted_data}TOP I/O PROCESSES:\n"
+    
+    # Format process data for better readability - avoid subshell issue
+    local process_lines=""
+    while IFS= read -r line; do
+        if echo "$line" | grep -q "PROCESS:"; then
+            local process_line=$(echo "$line" | sed 's/.*PROCESS: *//')
+            process_lines="${process_lines}${process_line}\n"
+        fi
+    done <<< "$processes_data"
+    
+    formatted_data="${formatted_data}${process_lines}"
+    
+    echo -e "$formatted_data"
+}
+
+# Function: Update Zabbix log with latest and peak data
+update_zabbix_log() {
+    local output_content=""
+    
+    # Add latest data if available
+    if [ -n "$LATEST_DISK_DATA" ]; then
+        output_content="$LATEST_DISK_DATA\n\n"
+    fi
+    
+    # Add peak data if available and different from latest
+    if [ -n "$PEAK_DISK_DATA" ] && [ "$PEAK_DISK_DATA" != "$LATEST_DISK_DATA" ]; then
+        output_content="${output_content}$PEAK_DISK_DATA"
+    fi
+    
+    # Write to Zabbix log file
+    echo -e "$output_content" > "$ZABBIX_LOG_FILE" 2>/dev/null
+}
+
 # Function: Graceful shutdown handler
 cleanup() {
     log_message "INFO" "Disk monitor stopped gracefully (PID: $$)"
+    # Update Zabbix log one final time before exit
+    update_zabbix_log
     exit 0
 }
 
@@ -218,6 +303,11 @@ monitor_disk() {
         rotate_log
         
         local alert_triggered=false
+        local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+        local system_info=$(get_system_info)
+        local highest_usage=0
+        local alert_details=""
+        local filesystem_details=""
         
         # Check disk usage
         get_disk_usage | while IFS=':' read usage partition mount; do
@@ -225,9 +315,17 @@ monitor_disk() {
                 log_message "WARN" "HIGH DISK USAGE: $usage% on $partition ($mount) - Threshold: ${DISK_USAGE_THRESHOLD}%"
                 
                 # Get detailed filesystem information
-                get_filesystem_details "$mount" | while IFS= read -r line; do
+                local fs_details=$(get_filesystem_details "$mount")
+                echo "$fs_details" | while IFS= read -r line; do
                     [ -n "$line" ] && log_message "INFO" "$line"
                 done
+                
+                # Track highest usage for Zabbix log
+                if [ "$usage" -gt "$highest_usage" ]; then
+                    highest_usage="$usage"
+                    alert_details="${usage}% on $partition ($mount)"
+                    filesystem_details="$fs_details"
+                fi
                 
                 alert_triggered=true
             fi
@@ -239,20 +337,49 @@ monitor_disk() {
             echo "$io_results" | while IFS=':' read util device details; do
                 if [ "$util" = "HIGH" ] || ([ -n "$util" ] && echo "$util" | grep -E '^[0-9]+$' >/dev/null && [ "$util" -ge "$DISK_IO_THRESHOLD" ]); then
                     log_message "WARN" "HIGH DISK I/O: $device - $details"
+                    
+                    # If no disk usage alert, use I/O alert for Zabbix log
+                    if [ "$highest_usage" -eq 0 ]; then
+                        alert_details="$device - $details"
+                        highest_usage="$util"
+                    fi
+                    
                     alert_triggered=true
                 fi
             done
         fi
         
-        # If any alert was triggered, log top I/O processes
+        # If any alert was triggered, log top I/O processes and update Zabbix log
         if [ "$alert_triggered" = true ]; then
-            log_message "INFO" "$(get_system_info)"
+            log_message "INFO" "$system_info"
             log_message "INFO" "Top $MAX_PROCESSES I/O consuming processes:"
             
-            get_top_io_processes $MAX_PROCESSES | while IFS= read -r line; do
-                [ -n "$line" ] && log_message "INFO" "$line"
-            done
+            local processes_output=$(get_top_io_processes $MAX_PROCESSES)
+            local processes_data=""
+            while IFS= read -r line; do
+                if [ -n "$line" ]; then
+                    log_message "INFO" "$line"
+                    processes_data="${processes_data}$line"$'\n'
+                fi
+            done <<< "$processes_output"
             log_message "INFO" "--- End of high disk usage/I/O report ---"
+
+            # Update Zabbix log data
+            local alert_type="USAGE"
+            if echo "$alert_details" | grep -q "-"; then
+                alert_type="IO"
+            fi
+
+            LATEST_DISK_DATA=$(format_disk_data_for_zabbix "$alert_type" "$alert_details" "$timestamp" "$system_info" "$processes_data" "$filesystem_details" "LATEST")
+            
+            # Check if this is a new peak
+            if [ "$highest_usage" -gt "$PEAK_DISK_USAGE" ]; then
+                PEAK_DISK_USAGE="$highest_usage"
+                PEAK_DISK_DATA=$(format_disk_data_for_zabbix "$alert_type" "$alert_details" "$timestamp" "$system_info" "$processes_data" "$filesystem_details" "PEAK")
+            fi
+            
+            # Update Zabbix log file
+            update_zabbix_log
         fi
         # No logging for normal disk usage - only log when threshold exceeded or errors occur
         
@@ -307,7 +434,8 @@ done
 
 # Display startup information
 echo "Disk Monitor Starting..."
-echo "Log file: $LOG_FILE"
+echo "Main log file: $LOG_FILE"
+echo "Zabbix log file: $ZABBIX_LOG_FILE"
 echo "Monitoring interval: ${INTERVAL} seconds"
 echo "Disk usage threshold: ${DISK_USAGE_THRESHOLD}%"
 echo "I/O threshold: ${DISK_IO_THRESHOLD}%"

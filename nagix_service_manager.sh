@@ -6,6 +6,7 @@
 SCRIPT_DIR="/root/bin/nagix-scripts"
 SYSTEMD_DIR="/etc/systemd/system"
 LOG_DIR="/var/log/nagix-logs"
+ZABBIX_LOG_DIR="/var/log/zabbix"
 
 # Available monitor types
 MONITOR_TYPES=("cpu" "ram" "disk" "network")
@@ -42,7 +43,7 @@ check_requirements() {
     fi
     
     # Create necessary directories
-    mkdir -p "$LOG_DIR" "$SCRIPT_DIR"
+    mkdir -p "$LOG_DIR" "$ZABBIX_LOG_DIR" "$SCRIPT_DIR"
 }
 
 deploy_service() {

@@ -6,14 +6,21 @@
 
 # Configuration Variables
 SCRIPT_NAME="cpu_monitor"                    # Script identifier for logging
-LOG_DIR="/var/log"                          # Log directory (fallback to /tmp if not writable)
+LOG_DIR="/var/log/nagix-logs"               # Main log directory
+ZABBIX_LOG_DIR="/var/log/zabbix"            # Zabbix log directory
 LOG_FILE=""                                 # Will be set based on permissions
+ZABBIX_LOG_FILE=""                          # Zabbix-specific log file (will be set based on permissions)
 INTERVAL=30                                 # Monitoring interval in seconds
-CPU_THRESHOLD=80                            # CPU threshold to trigger detailed logging
+CPU_THRESHOLD=85                            # CPU threshold to trigger detailed logging
 MAX_PROCESSES=10                            # Number of top processes to log
 MAX_LOG_SIZE=10485760                       # Max log size in bytes (10MB)
 FORENSIC_MODE=false                         # Forensic mode for detailed incident analysis
 FORENSIC_DURATION=300                       # Duration for forensic mode in seconds (5 minutes)
+
+# Zabbix logging variables
+PEAK_CPU_USAGE=0                            # Track peak CPU usage
+PEAK_CPU_DATA=""                            # Store complete peak CPU interval data
+LATEST_CPU_DATA=""                          # Store latest CPU interval data
 
 # Color codes for terminal output (safe fallback if not supported)
 RED='\033[0;31m'
@@ -23,20 +30,30 @@ NC='\033[0m' # No Color
 
 # Function: Setup logging with fallback options
 setup_logging() {
-    # Try to write to /var/log first, fallback to /tmp, then current directory
-    if [ -w "$LOG_DIR" ]; then
+    # Create directories if they don't exist
+    mkdir -p "$LOG_DIR" "$ZABBIX_LOG_DIR" 2>/dev/null
+    
+    # Try to write to designated directories first, fallback to /tmp, then current directory
+    if [ -w "$LOG_DIR" ] && [ -w "$ZABBIX_LOG_DIR" ]; then
         LOG_FILE="$LOG_DIR/${SCRIPT_NAME}.log"
+        ZABBIX_LOG_FILE="$ZABBIX_LOG_DIR/zabbix_cpu.log"
     elif [ -w "/tmp" ]; then
         LOG_FILE="/tmp/${SCRIPT_NAME}.log"
-        echo "Warning: Using /tmp for logging - /var/log not writable"
+        ZABBIX_LOG_FILE="/tmp/zabbix_cpu.log"
+        echo "Warning: Using /tmp for logging - designated directories not writable"
     else
         LOG_FILE="./${SCRIPT_NAME}.log"
+        ZABBIX_LOG_FILE="./zabbix_cpu.log"
         echo "Warning: Using current directory for logging"
     fi
     
-    # Create log file if it doesn't exist
+    # Create log files if they don't exist
     touch "$LOG_FILE" 2>/dev/null || {
-        echo "Error: Cannot create log file. Check permissions."
+        echo "Error: Cannot create main log file. Check permissions."
+        exit 1
+    }
+    touch "$ZABBIX_LOG_FILE" 2>/dev/null || {
+        echo "Error: Cannot create Zabbix log file. Check permissions."
         exit 1
     }
 }
@@ -111,9 +128,59 @@ get_system_info() {
     echo "Hostname: $hostname | Uptime: $uptime | Load Average:$load_avg | Memory: ${memory_info:-"N/A"}"
 }
 
+# Function: Format CPU data for Zabbix log (cleaner format)
+format_cpu_data_for_zabbix() {
+    local cpu_usage="$1"
+    local timestamp="$2"
+    local system_info="$3"
+    local processes_data="$4"
+    local event_type="$5"  # LATEST or PEAK
+    
+    local formatted_data=""
+    formatted_data="=== CPU ALERT: ${cpu_usage}% at ${timestamp} (${event_type}) ===\n"
+    formatted_data="${formatted_data}${system_info}\n\n"
+    formatted_data="${formatted_data}TOP PROCESSES:\n"
+    
+    # Format process data for better readability - avoid subshell issue
+    local process_lines=""
+    while IFS= read -r line; do
+        if echo "$line" | grep -q "PROCESS:"; then
+            # Extract PID, PCPU, and CMD from the process line
+            local process_line=$(echo "$line" | sed 's/.*PROCESS: *//')
+            local pid=$(echo "$process_line" | awk '{print $1}')
+            local pcpu=$(echo "$process_line" | awk '{print $4}')
+            local cmd=$(echo "$process_line" | awk '{for(i=3;i<=NF;i++) printf "%s ", $i; print ""}' | sed 's/ *$//')
+            process_lines="${process_lines}PID: ${pid} | CPU: ${pcpu}% | CMD: ${cmd}\n"
+        fi
+    done <<< "$processes_data"
+    
+    formatted_data="${formatted_data}${process_lines}"
+    echo -e "$formatted_data"
+}
+
+# Function: Update Zabbix log with latest and peak data
+update_zabbix_log() {
+    local output_content=""
+    
+    # Add latest data if available
+    if [ -n "$LATEST_CPU_DATA" ]; then
+        output_content="$LATEST_CPU_DATA\n\n"
+    fi
+    
+    # Add peak data if available and different from latest
+    if [ -n "$PEAK_CPU_DATA" ] && [ "$PEAK_CPU_DATA" != "$LATEST_CPU_DATA" ]; then
+        output_content="${output_content}$PEAK_CPU_DATA"
+    fi
+    
+    # Write to Zabbix log file
+    echo -e "$output_content" > "$ZABBIX_LOG_FILE" 2>/dev/null
+}
+
 # Function: Graceful shutdown handler
 cleanup() {
     log_message "INFO" "CPU monitor stopped gracefully (PID: $$)"
+    # Update Zabbix log one final time before exit
+    update_zabbix_log
     exit 0
 }
 
@@ -190,6 +257,7 @@ monitor_cpu() {
         if [ "$cpu_int" -ge "$CPU_THRESHOLD" ] || [ "$FORENSIC_MODE" = "true" ]; then
             local log_level="WARN"
             local reason="HIGH CPU USAGE"
+            local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
             
             if [ "$FORENSIC_MODE" = "true" ]; then
                 log_level="INFO"
@@ -197,14 +265,20 @@ monitor_cpu() {
             fi
             
             log_message "$log_level" "$reason: ${cpu_usage}% (Threshold: ${CPU_THRESHOLD}%)"
-            log_message "INFO" "$(get_system_info)"
+            local system_info=$(get_system_info)
+            log_message "INFO" "$system_info"
             log_message "INFO" "Top $MAX_PROCESSES CPU consuming processes:"
             
-            # Log top processes with proper formatting
-            echo "$(get_top_processes $MAX_PROCESSES)" | while IFS= read -r line; do
-                [ -n "$line" ] && log_message "INFO" "PROCESS: $line"
-            done
-            
+            # Collect process data once for both main log and Zabbix formatting
+            local processes_output=$(get_top_processes $MAX_PROCESSES)
+            local processes_for_zabbix=""
+            while IFS= read -r line; do
+                if [ -n "$line" ]; then
+                    log_message "INFO" "PROCESS: $line"
+                    processes_for_zabbix="${processes_for_zabbix}PROCESS: $line"$'\n'
+                fi
+            done <<< "$processes_output"
+
             # Enhanced logging for forensic mode
             if [ "$FORENSIC_MODE" = "true" ]; then
                 # Log additional system context
@@ -212,8 +286,21 @@ monitor_cpu() {
                 log_message "INFO" "CONTEXT: Memory usage: $(free -h | grep Mem | awk '{print $3"/"$2}')"
                 log_message "INFO" "CONTEXT: Active connections: $(ss -tun 2>/dev/null | wc -l || echo 'N/A')"
             fi
-            
+
             log_message "INFO" "--- End of $reason report ---"
+
+            # Update Zabbix log data using the formatted process data
+            LATEST_CPU_DATA=$(format_cpu_data_for_zabbix "$cpu_usage" "$timestamp" "$system_info" "$processes_for_zabbix" "LATEST")
+            
+            # Check if this is a new peak
+            local cpu_int_current=$(echo "$cpu_usage" | cut -d'.' -f1)
+            if [ "$cpu_int_current" -gt "$PEAK_CPU_USAGE" ]; then
+                PEAK_CPU_USAGE="$cpu_int_current"
+                PEAK_CPU_DATA=$(format_cpu_data_for_zabbix "$cpu_usage" "$timestamp" "$system_info" "$processes_for_zabbix" "PEAK")
+            fi
+            
+            # Update Zabbix log file
+            update_zabbix_log
         fi
         # Normal mode: no logging for normal CPU usage - only log when threshold exceeded or errors occur
         
@@ -270,7 +357,8 @@ done
 
 # Display startup information
 echo "CPU Monitor Starting..."
-echo "Log file: $LOG_FILE"
+echo "Main log file: $LOG_FILE"
+echo "Zabbix log file: $ZABBIX_LOG_FILE"
 echo "Monitoring interval: ${INTERVAL} seconds"
 echo "CPU threshold: ${CPU_THRESHOLD}%"
 echo "Max processes to log: $MAX_PROCESSES"
